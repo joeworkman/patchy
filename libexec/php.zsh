@@ -128,6 +128,31 @@ function switch_php_version() {
     php -v | head -1
 }
 
+# Run one 'pecl install', answering its prompts. Output goes to the terminal
+# and to the log file, so the summary can quote the first error. Extra
+# arguments are pecl flags (-f). The exit status means nothing: the caller
+# checks for the .so.
+function pecl_install_one() {
+    local ext=$1 log=$2
+    shift 2
+    case $ext in
+        yaml)
+            (echo "$(brew --prefix libyaml)"; yes "") | pecl install "$@" yaml
+            ;;
+        memcached)
+            local zlib_dir
+            zlib_dir=$(brew --prefix zlib)
+            local libmemcached_dir
+            libmemcached_dir=$(brew --prefix libmemcached)
+            printf '%s\n' "$libmemcached_dir" "$zlib_dir" "no" "no" "no" "no" "no" "yes" "yes" | pecl install "$@" memcached
+            ;;
+        *)
+            yes "" | pecl install "$@" "$ext"
+            ;;
+    esac 2>&1 | tee "$log"
+    return 0
+}
+
 function install_pecl_extensions() {
     echo "Installing PECL extensions for current PHP version..."
     php -v | head -1
@@ -145,26 +170,25 @@ function install_pecl_extensions() {
         mkdir -p "$pecl_ext_dir"
     fi
 
+    local log_dir
+    log_dir=$(mktemp -d -t patchy-pecl) || return 1
+
+    # An extension is installed when its .so is in this PHP's extension
+    # directory; pecl's word isn't enough. Its list of installed packages is
+    # shared by every version the "php" formula has been, so after PHP moves
+    # to a new version pecl answers "already installed" and builds nothing.
+    # -f makes it build anyway.
     local extensions=("redis" "apcu" "imagick" "yaml" "pcov" "memcached")
     local ext
     for ext in "${extensions[@]}"; do
         echo ""
-        echo "Installing $ext..."
-        case $ext in
-            yaml)
-                (echo "$(brew --prefix libyaml)"; yes "") | pecl install yaml || true
-                ;;
-            memcached)
-                local zlib_dir
-                zlib_dir=$(brew --prefix zlib)
-                local libmemcached_dir
-                libmemcached_dir=$(brew --prefix libmemcached)
-                printf '%s\n' "$libmemcached_dir" "$zlib_dir" "no" "no" "no" "no" "no" "yes" "yes" | pecl install memcached || true
-                ;;
-            *)
-                yes "" | pecl install "$ext" || true
-                ;;
-        esac
+        if [ -f "$pecl_ext_dir/$ext.so" ]; then
+            echo "Installing $ext..."
+            pecl_install_one "$ext" "$log_dir/$ext.log"
+        else
+            echo "Installing $ext (no $ext.so for this PHP yet, building it)..."
+            pecl_install_one "$ext" "$log_dir/$ext.log" -f
+        fi
     done
 
     local ini_file
@@ -174,10 +198,20 @@ function install_pecl_extensions() {
     fi
 
     echo ""
-    echo "Adding extensions to php.ini: $ini_file"
+    echo "Updating php.ini: $ini_file"
 
+    # php.ini only loads what was built. A line for a missing .so makes every
+    # php run print a startup warning, so it is taken out.
+    local failed=() line_re
     for ext in "${extensions[@]}"; do
-        if ! grep -qE "extension=.?${ext}(\.so)?.?$" "$ini_file"; then
+        line_re="^[[:space:]]*extension[[:space:]]*=[[:space:]]*[\"']?${ext}(\\.so)?[\"']?[[:space:]]*\$"
+        if [ ! -f "$pecl_ext_dir/$ext.so" ]; then
+            failed+=("$ext")
+            if grep -qE "$line_re" "$ini_file"; then
+                sed -i '' -E "/$line_re/d" "$ini_file"
+                echo "Removed: extension=\"$ext.so\" ($ext.so is not in $pecl_ext_dir)"
+            fi
+        elif ! grep -qE "extension=.?${ext}(\.so)?.?$" "$ini_file"; then
             echo "extension=\"$ext.so\"" >> "$ini_file"
             echo "Added: extension=\"$ext.so\""
         else
@@ -186,5 +220,26 @@ function install_pecl_extensions() {
     done
 
     echo ""
+    echo "PECL extensions for $(php -d display_startup_errors=0 -r 'echo "PHP ", PHP_VERSION;' 2>/dev/null):"
+    local reason
+    for ext in "${extensions[@]}"; do
+        if [ ! -f "$pecl_ext_dir/$ext.so" ]; then
+            reason=$(grep -m1 -E 'error:|ERROR:|No releases|is already installed' "$log_dir/$ext.log" 2>/dev/null)
+            printf '  %-10s NOT INSTALLED  %s\n' "$ext" "${reason:-see the build log}"
+        elif php -d display_startup_errors=0 -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' "$ext" 2>/dev/null; then
+            printf '  %-10s loaded\n' "$ext"
+        else
+            printf '  %-10s installed, but PHP is not loading it (check %s)\n' "$ext" "$ini_file"
+        fi
+    done
+
+    echo ""
+    if [ ${#failed[@]} -gt 0 ]; then
+        fail pecl_install_failed "${#failed[@]} of ${#extensions[@]} extensions could not be built for this PHP: ${failed[*]}" \
+            "They are not in php.ini. Build logs: $log_dir"$'\n'"An extension that doesn't compile needs a release that supports this PHP version."
+        return 1
+    fi
+
+    rm -rf "$log_dir"
     echo "PECL extensions installed and configured."
 }
